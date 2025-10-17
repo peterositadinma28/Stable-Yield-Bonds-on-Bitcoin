@@ -6,6 +6,8 @@
 (define-constant ERR_BOND_MATURE (err u104))
 (define-constant ERR_ALREADY_CLAIMED (err u105))
 
+(define-constant ERR_TRANSFER_FAILED (err u107))
+
 (define-data-var bond-counter uint u0)
 (define-data-var total-bonds-issued uint u0)
 (define-data-var contract-balance uint u0)
@@ -203,4 +205,58 @@
     contract-balance: (var-get contract-balance),
     active-pools: (var-get pool-counter)
   }
+)
+
+(define-map transfer-history
+  { bond-id: uint, transfer-count: uint }
+  {
+    from: principal,
+    to: principal,
+    transfer-block: uint,
+    yield-at-transfer: uint
+  }
+)
+
+(define-data-var transfer-counter uint u0)
+
+(define-public (transfer-bond (bond-id uint) (new-holder principal))
+  (let
+    (
+      (bond-data (unwrap! (map-get? bonds { bond-id: bond-id }) ERR_BOND_NOT_FOUND))
+      (current-block stacks-block-height)
+      (current-holder (get holder bond-data))
+    )
+    (asserts! (is-eq current-holder tx-sender) ERR_UNAUTHORIZED)
+    (asserts! (get is-active bond-data) ERR_BOND_NOT_FOUND)
+    (asserts! (not (is-eq current-holder new-holder)) ERR_INVALID_AMOUNT)
+    (asserts! (< current-block (get maturity-block bond-data)) ERR_BOND_MATURE)
+    
+    (let
+      (
+        (yield-amount (unwrap! (calculate-yield bond-id) ERR_INVALID_AMOUNT))
+        (transfer-id (+ (var-get transfer-counter) u1))
+      )
+      (map-set bonds
+        { bond-id: bond-id }
+        (merge bond-data { holder: new-holder, last-claim-block: current-block })
+      )
+      
+      (map-set transfer-history
+        { bond-id: bond-id, transfer-count: transfer-id }
+        {
+          from: current-holder,
+          to: new-holder,
+          transfer-block: current-block,
+          yield-at-transfer: yield-amount
+        }
+      )
+      
+      (var-set transfer-counter transfer-id)
+      (ok { bond-id: bond-id, new-holder: new-holder, yield-transferred: yield-amount })
+    )
+  )
+)
+
+(define-read-only (get-transfer-history (bond-id uint) (transfer-count uint))
+  (map-get? transfer-history { bond-id: bond-id, transfer-count: transfer-count })
 )
