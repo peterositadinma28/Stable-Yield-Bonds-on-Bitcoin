@@ -8,6 +8,15 @@
 
 (define-constant ERR_TRANSFER_FAILED (err u107))
 
+(define-data-var emergency-pause bool false)
+(define-data-var pause-initiated-at uint u0)
+(define-data-var pause-vote-count uint u0)
+(define-data-var pause-vote-value uint u0)
+(define-data-var last-pause-block uint u0)
+(define-constant PAUSE_THRESHOLD u30)
+(define-constant PAUSE_COOLDOWN u144)
+(define-constant PAUSE_DURATION u1008)
+
 (define-data-var bond-counter uint u0)
 (define-data-var total-bonds-issued uint u0)
 (define-data-var contract-balance uint u0)
@@ -259,4 +268,84 @@
 
 (define-read-only (get-transfer-history (bond-id uint) (transfer-count uint))
   (map-get? transfer-history { bond-id: bond-id, transfer-count: transfer-count })
+)
+
+
+(define-map pause-voters
+  { voter: principal }
+  { voted: bool, vote-block: uint, bond-value: uint }
+)
+
+(define-map pause-events
+  { event-id: uint }
+  { initiated-by: principal, pause-block: uint, unpause-block: uint, total-votes: uint }
+)
+
+(define-data-var pause-event-counter uint u0)
+
+(define-public (vote-emergency-pause)
+  (let
+    (
+      (voter-bonds (default-to { bond-ids: (list) } (map-get? user-bonds { user: tx-sender })))
+      (voter-data (map-get? pause-voters { voter: tx-sender }))
+      (current-block stacks-block-height)
+      (total-value (fold calculate-bonds-value (get bond-ids voter-bonds) u0))
+    )
+    (asserts! (> total-value u0) ERR_UNAUTHORIZED)
+    (asserts! (is-none voter-data) ERR_ALREADY_CLAIMED)
+    (asserts! (>= (- current-block (var-get last-pause-block)) PAUSE_COOLDOWN) ERR_BOND_MATURE)
+    
+    (map-set pause-voters { voter: tx-sender } { voted: true, vote-block: current-block, bond-value: total-value })
+    (var-set pause-vote-count (+ (var-get pause-vote-count) u1))
+    (var-set pause-vote-value (+ (var-get pause-vote-value) total-value))
+    
+    (let
+      (
+        (total-bonds-value (var-get contract-balance))
+        (vote-percentage (/ (* (var-get pause-vote-value) u100) total-bonds-value))
+      )
+      (if (>= vote-percentage PAUSE_THRESHOLD)
+        (begin
+          (var-set emergency-pause true)
+          (var-set pause-initiated-at current-block)
+          (var-set last-pause-block current-block)
+          (let ((event-id (+ (var-get pause-event-counter) u1)))
+            (map-set pause-events { event-id: event-id }
+              { initiated-by: tx-sender, pause-block: current-block, unpause-block: u0, total-votes: (var-get pause-vote-count) }
+            )
+            (var-set pause-event-counter event-id)
+          )
+          (ok { paused: true, vote-percentage: vote-percentage })
+        )
+        (ok { paused: false, vote-percentage: vote-percentage })
+      )
+    )
+  )
+)
+
+(define-public (unpause-operations)
+  (let ((current-block stacks-block-height))
+    (asserts! (var-get emergency-pause) ERR_BOND_NOT_FOUND)
+    (asserts! (>= (- current-block (var-get pause-initiated-at)) PAUSE_DURATION) ERR_BOND_MATURE)
+    (var-set emergency-pause false)
+    (var-set pause-vote-count u0)
+    (var-set pause-vote-value u0)
+    (ok true)
+  )
+)
+
+(define-read-only (get-pause-status)
+  {
+    is-paused: (var-get emergency-pause),
+    pause-block: (var-get pause-initiated-at),
+    votes-count: (var-get pause-vote-count),
+    votes-value: (var-get pause-vote-value)
+  }
+)
+
+(define-private (calculate-bonds-value (bond-id uint) (acc uint))
+  (match (map-get? bonds { bond-id: bond-id })
+    bond-data (+ acc (get principal-amount bond-data))
+    acc
+  )
 )
